@@ -1,0 +1,111 @@
+#!/usr/bin/env python3
+"""Configure a git remote to fetch via HTTPS and push via SSH (public repos only).
+
+    [remote "origin"]
+	url = https://gitlab.com/group/project.git
+	pushurl = git@gitlab.com:group/project.git
+
+Usage:
+    git origin-https                      # current repo
+    git origin-https ~/src/albina-euregio/*
+    git origin-https -n ...               # dry run
+    git origin-https -f ...               # skip the public check
+    git origin-https -r upstream ...      # other remote than origin
+"""
+
+import argparse
+import os
+import re
+import subprocess
+import sys
+from pathlib import Path
+
+HOSTS = ("gitlab.com", "github.com")
+
+URL_PATTERNS = (
+    re.compile(r"^(?:ssh://)?git@(?P<host>[^:/]+)[:/](?P<path>.+?)(?:\.git)?/?$"),
+    re.compile(r"^https?://(?:[^@/]+@)?(?P<host>[^/]+)/(?P<path>.+?)(?:\.git)?/?$"),
+)
+
+
+def git(repo: Path, *args: str, check: bool = True) -> str:
+    return subprocess.run(
+        ["git", "-C", str(repo), *args],
+        check=check,
+        capture_output=True,
+        text=True,
+    ).stdout.strip()
+
+
+def parse(url: str) -> tuple[str, str] | None:
+    for pattern in URL_PATTERNS:
+        if m := pattern.match(url):
+            return m["host"].lower(), m["path"]
+    return None
+
+
+def is_public(https_url: str) -> bool:
+    """Anonymous ls-remote: succeeds only if the repo is publicly readable."""
+    env = os.environ | {"GIT_TERMINAL_PROMPT": "0", "GIT_ASKPASS": "/bin/true", "SSH_ASKPASS": "/bin/true"}
+    result = subprocess.run(
+        ["git", "-c", "credential.helper=", "ls-remote", "--quiet", https_url, "HEAD"],
+        env=env,
+        capture_output=True,
+        text=True,
+        timeout=30,
+    )
+    return result.returncode == 0
+
+
+def process(repo: Path, remote: str, dry_run: bool, force: bool) -> bool:
+    if not (repo / ".git").exists():
+        print(f"skip {repo}: not a git repository")
+        return True
+    url = git(repo, "config", "--get", f"remote.{remote}.url", check=False)
+    if not url:
+        print(f"skip {repo}: no remote {remote!r}")
+        return True
+    parsed = parse(url)
+    if not parsed or parsed[0] not in HOSTS:
+        print(f"skip {repo}: unsupported URL {url}")
+        return True
+    host, path = parsed
+    https_url = f"https://{host}/{path}.git"
+    push_url = f"git@{host}:{path}.git"
+    current_push = git(repo, "config", "--get", f"remote.{remote}.pushurl", check=False)
+    if url == https_url and current_push == push_url:
+        print(f"ok   {repo}")
+        return True
+    if not force and not is_public(https_url):
+        print(f"skip {repo}: {https_url} is not public")
+        return True
+    print(f"set  {repo}\n\turl = {https_url}\n\tpushurl = {push_url}")
+    if not dry_run:
+        git(repo, "config", f"remote.{remote}.url", https_url)
+        git(repo, "config", f"remote.{remote}.pushurl", push_url)
+    return True
+
+
+def main() -> int:
+    parser = argparse.ArgumentParser(description=__doc__.splitlines()[0])
+    parser.add_argument("repos", nargs="*", type=Path, default=[Path.cwd()], help="repository directories (default: cwd)")
+    parser.add_argument("-r", "--remote", default="origin", help="remote name (default: origin)")
+    parser.add_argument("-n", "--dry-run", action="store_true", help="only print what would change")
+    parser.add_argument("-f", "--force", action="store_true", help="skip the public-repository check")
+    args = parser.parse_args()
+
+    ok = True
+    for repo in args.repos:
+        if repo == Path.cwd() and not (repo / ".git").exists():
+            top = git(repo, "rev-parse", "--show-toplevel", check=False)
+            repo = Path(top) if top else repo
+        try:
+            ok &= process(repo.expanduser().resolve(), args.remote, args.dry_run, args.force)
+        except (subprocess.SubprocessError, OSError) as e:
+            print(f"fail {repo}: {e}", file=sys.stderr)
+            ok = False
+    return 0 if ok else 1
+
+
+if __name__ == "__main__":
+    sys.exit(main())
